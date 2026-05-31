@@ -17,4 +17,6 @@ namespace DLLMAIN::GoldInInventory::Hooks
     bool IsIgnoringFakeGoldEvents();
 
     bool Install();
+
+    bool RegisterHarvestSink();
 }

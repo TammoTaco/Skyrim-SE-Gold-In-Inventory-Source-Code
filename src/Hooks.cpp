@@ -10,113 +10,89 @@ namespace DLLMAIN::GoldInInventory::Hooks
 {
     namespace
     {
+        bool g_initializing = true;
         bool g_ignoreFakeGoldEvents = false;
+
         constexpr std::uint32_t kNonPlayableFlag = 1u << 2;
 
-        struct PendingNearbyFakeGoldCleanup
-        {
-            RE::NiPoint3 origin{};
-            std::int32_t amount{ 0 };
-        };
+        bool IsVRRuntime() { return REL::Module::IsVR(); }
 
-        std::vector<PendingNearbyFakeGoldCleanup> g_pendingNearbyFakeGoldCleanup;
-
-        bool IsVRRuntime()
+        float DistanceSquared(const RE::NiPoint3& a, const RE::NiPoint3& b)
         {
-            return REL::Module::IsVR();
+            const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+            return dx * dx + dy * dy + dz * dz;
         }
 
         void QueueRuntimeRefresh()
         {
-            auto* taskInterface = SKSE::GetTaskInterface();
-            if (!taskInterface) {
-                LOG_ERROR("QueueRuntimeRefresh failed: no SKSE task interface.");
-                return;
-            }
-
-            taskInterface->AddTask([]() {
-                LOG_TRACE("Running deferred Runtime::Refresh().");
-                Runtime::Refresh();
-                });
+            auto* task = SKSE::GetTaskInterface();
+            if (!task) { LOG_ERROR("QueueRuntimeRefresh: no task interface."); return; }
+            task->AddTask([]() { Runtime::Refresh(); });
         }
 
-        bool IsRelevantMenu(const RE::BSFixedString& a_menuName)
+        // Menu helpers
+        // excluded barter since it causes issues
+
+        bool IsRelevantMenu(const RE::BSFixedString& a)
         {
-            return a_menuName == RE::TweenMenu::MENU_NAME ||
-                a_menuName == RE::InventoryMenu::MENU_NAME ||
-                a_menuName == RE::ContainerMenu::MENU_NAME ||
-                a_menuName == RE::BarterMenu::MENU_NAME ||
-                a_menuName == RE::Console::MENU_NAME ||
-                a_menuName == RE::JournalMenu::MENU_NAME;
+            return a == RE::TweenMenu::MENU_NAME || a == RE::InventoryMenu::MENU_NAME ||
+                a == RE::ContainerMenu::MENU_NAME || a == RE::BarterMenu::MENU_NAME ||
+                a == RE::Console::MENU_NAME || a == RE::JournalMenu::MENU_NAME;
         }
 
-        bool ShouldCheckSettingsOnClose(const RE::BSFixedString& a_menuName)
+        bool IsMCMMenu(const RE::BSFixedString& a)
         {
-            return a_menuName == RE::Console::MENU_NAME ||
-                a_menuName == RE::JournalMenu::MENU_NAME ||
-                a_menuName == RE::TweenMenu::MENU_NAME ||
-                a_menuName == RE::InventoryMenu::MENU_NAME;
+            return a == "Mod Configuration Menu"
+                || a == "MCM"
+                || a == "SKI_ConfigMenu";
         }
 
-        bool IsBlockedMenu(const RE::BSFixedString& a_menuName)
+        bool ShouldCheckSettingsOnClose(const RE::BSFixedString& a)
         {
-            return a_menuName == RE::ContainerMenu::MENU_NAME ||
-                a_menuName == RE::BarterMenu::MENU_NAME;
+            return a == RE::Console::MENU_NAME
+                || a == RE::JournalMenu::MENU_NAME
+                || a == RE::TweenMenu::MENU_NAME
+                || a == RE::InventoryMenu::MENU_NAME
+                || IsMCMMenu(a);
         }
 
-        bool IsInventoryStyleMenu(const RE::BSFixedString& a_menuName)
+        bool IsBlockedMenu(const RE::BSFixedString& a)
         {
-            return a_menuName == RE::TweenMenu::MENU_NAME ||
-                a_menuName == RE::InventoryMenu::MENU_NAME;
+            return a == RE::ContainerMenu::MENU_NAME || a == RE::BarterMenu::MENU_NAME;
         }
+
+        bool IsInventoryStyleMenu(const RE::BSFixedString& a)
+        {
+            return a == RE::TweenMenu::MENU_NAME || a == RE::InventoryMenu::MENU_NAME;
+        }
+
+        // FakeGold playable state
+        //annoying but needed for the fakegold to not show up in certain menus.
 
         void SetFakeGoldPlayable(bool a_playable)
         {
             RE::TESObjectMISC* fakeGold = Forms::GetFakeGold();
             RE::TESObjectMISC* realGold = Forms::GetRealGold();
-            const Settings::Data& settings = Settings::Get();
-            if (!fakeGold) {
-                LOG_ERROR("SetFakeGoldPlayable failed: FakeGold form not found.");
-                return;
-            }
-
+            if (!fakeGold || !realGold) { LOG_ERROR("SetFakeGoldPlayable: missing forms."); return; }
+            const Settings::Data& s = Settings::Get();
             if (a_playable) {
                 fakeGold->formFlags &= ~kNonPlayableFlag;
-                if (settings.goldHasWeight) {
-                    fakeGold->weight = settings.goldWeight;
-                    realGold->weight = 0.0f;
-                }
-                else {
-                    fakeGold->weight = 0.0f;
-                    realGold->weight = 0.0f;
-                }
+                fakeGold->weight = s.goldHasWeight ? s.goldWeight : 0.0f;
+                realGold->weight = 0.0f;
             }
             else {
                 fakeGold->formFlags |= kNonPlayableFlag;
-                if (settings.goldHasWeight) {
-                    fakeGold->weight = 0.0f;
-                    realGold->weight = settings.goldWeight;
-                }
-                else {
-                    fakeGold->weight = 0.0f;
-                    realGold->weight = 0.0f;
-                }
+                fakeGold->weight = 0.0f;
+                realGold->weight = s.goldHasWeight ? s.goldWeight : 0.0f;
             }
         }
 
         void RestoreFakeGoldPlayableStateFromMenus()
         {
             RE::UI* ui = RE::UI::GetSingleton();
-            if (!ui) {
-                SetFakeGoldPlayable(true);
-                return;
-            }
-
-            const bool blockedMenuOpen =
-                ui->IsMenuOpen(RE::ContainerMenu::MENU_NAME) ||
-                ui->IsMenuOpen(RE::BarterMenu::MENU_NAME);
-
-            SetFakeGoldPlayable(!blockedMenuOpen);
+            if (!ui) { SetFakeGoldPlayable(true); return; }
+            SetFakeGoldPlayable(!ui->IsMenuOpen(RE::ContainerMenu::MENU_NAME) &&
+                !ui->IsMenuOpen(RE::BarterMenu::MENU_NAME));
         }
 
         void RefreshWithFakeGoldHidden()
@@ -126,362 +102,314 @@ namespace DLLMAIN::GoldInInventory::Hooks
             RestoreFakeGoldPlayableStateFromMenus();
         }
 
-        bool IsRealGoldBase(RE::FormID a_baseObj)
+        // FormID helpers
+
+        bool IsRealGoldBase(RE::FormID id) { auto* f = Forms::GetRealGold(); return f && id == f->GetFormID(); }
+        bool IsFakeGoldBase(RE::FormID id) { auto* f = Forms::GetFakeGold(); return f && id == f->GetFormID(); }
+
+        bool IsFakeGoldPickupBase(RE::FormID id)
         {
-            auto realGold = Forms::GetRealGold();
-            return realGold && a_baseObj == realGold->GetFormID();
+            if (auto* f = Forms::GetFakeGoldPileBig())     if (id == f->GetFormID()) return true;
+            if (auto* f = Forms::GetFakeGoldPileSmall())   if (id == f->GetFormID()) return true;
+            if (auto* f = Forms::GetFakeGoldPouchLarge())  if (id == f->GetFormID()) return true;
+            if (auto* f = Forms::GetFakeGoldPouchMedium()) if (id == f->GetFormID()) return true;
+            if (auto* f = Forms::GetFakeGoldPouchSmall())  if (id == f->GetFormID()) return true;
+            return false;
         }
 
-        bool IsFakeGoldBase(RE::FormID a_baseObj)
+        //drop helpers
+
+        bool HasWorldReference(const RE::TESContainerChangedEvent& e) { return static_cast<bool>(e.reference.get()); }
+
+        std::int32_t ResolveDroppedGoldAmount(const RE::TESContainerChangedEvent& e)
         {
-            auto fakeGold = Forms::GetFakeGold();
-            return fakeGold && a_baseObj == fakeGold->GetFormID();
-        }
-
-        float DistanceSquared(const RE::NiPoint3& a, const RE::NiPoint3& b)
-        {
-            const float dx = a.x - b.x;
-            const float dy = a.y - b.y;
-            const float dz = a.z - b.z;
-            return dx * dx + dy * dy + dz * dz;
-        }
-
-        bool HasWorldReference(const RE::TESContainerChangedEvent& a_event)
-        {
-            return static_cast<bool>(a_event.reference.get());
-        }
-
-        std::int32_t ResolveDroppedGoldAmount(const RE::TESContainerChangedEvent& a_event)
-        {
-            const auto fallback = (std::max)(1, a_event.itemCount);
-
-            if (!HasWorldReference(a_event)) {
-                return fallback;
-            }
-
-            RE::TESObjectREFR* ref = a_event.reference.get().get();
-            if (!ref) {
-                return fallback;
-            }
-
-            return (std::max)(1, static_cast<std::int32_t>(ref->extraList.GetCount()));
+            const auto fallback = (std::max)(1, e.itemCount);
+            if (!HasWorldReference(e)) return fallback;
+            RE::TESObjectREFR* ref = e.reference.get().get();
+            return ref ? (std::max)(1, static_cast<std::int32_t>(ref->extraList.GetCount())) : fallback;
         }
 
         void DeleteDroppedFakeGoldRef(RE::TESObjectREFR* a_ref)
         {
-            if (!a_ref) {
-                return;
-            }
-
+            if (!a_ref) return;
             a_ref->Disable();
             a_ref->SetDelete(true);
         }
 
-        void QueuePendingNearbyFakeGoldCleanup(const RE::NiPoint3& a_origin, std::int32_t a_amount)
+        // Stray FakeGold cleanup 
+        // cleanup spread over 1 second 
+
+        void QueueRepeatedNearbyFakeGoldCleanup(RE::NiPoint3 a_origin, int a_frames)
         {
-            g_pendingNearbyFakeGoldCleanup.push_back({
-                a_origin,
-                (std::max)(1, a_amount)
-                });
-        }
+            auto* task = SKSE::GetTaskInterface();
+            if (!task || a_frames <= 0) return;
 
-        void ProcessPendingNearbyFakeGoldCleanup()
-        {
-            if (g_pendingNearbyFakeGoldCleanup.empty()) {
-                return;
-            }
+            task->AddTask([a_origin, a_frames]() {
+                RE::PlayerCharacter* player = RE::PlayerCharacter::GetSingleton();
+                RE::TESObjectMISC* fakeGold = Forms::GetFakeGold();
 
-            RE::PlayerCharacter* player = RE::PlayerCharacter::GetSingleton();
-            RE::TESObjectMISC* fakeGold = Forms::GetFakeGold();
+                if (player && fakeGold) {
+                    RE::TESObjectCELL* cell = player->GetParentCell();
+                    if (cell) {
+                        constexpr float kMaxDistSq = 400.0f * 400.0f;
+                        std::vector<RE::TESObjectREFR*> toDelete;
 
-            if (!player || !fakeGold) {
-                g_pendingNearbyFakeGoldCleanup.clear();
-                return;
-            }
+                        cell->ForEachReference([&](RE::TESObjectREFR* ref) {
+                            if (ref && !ref->IsDisabled() &&
+                                ref->GetBaseObject() == fakeGold &&
+                                DistanceSquared(ref->GetPosition(), a_origin) <= kMaxDistSq)
+                                toDelete.push_back(ref);
+                            return RE::BSContainer::ForEachResult::kContinue;
+                            });
 
-            RE::TESObjectCELL* cell = player->GetParentCell();
-            if (!cell) {
-                g_pendingNearbyFakeGoldCleanup.clear();
-                return;
-            }
-
-            constexpr float kMaxDistSq = 300.0f * 300.0f;
-
-            for (const auto& req : g_pendingNearbyFakeGoldCleanup) {
-                std::vector<RE::TESObjectREFR*> refsToDelete;
-
-                cell->ForEachReference([&](RE::TESObjectREFR* ref) {
-                    if (!ref) {
-                        return RE::BSContainer::ForEachResult::kContinue;
+                        for (auto* ref : toDelete) {
+                            LOG_TRACE("RepeatedCleanup: deleting stray FakeGold ref {:08X} ({} frames left).",
+                                ref->GetFormID(), a_frames);
+                            ref->Disable();
+                            ref->SetDelete(true);
+                        }
                     }
-
-                    if (ref->GetBaseObject() == fakeGold &&
-                        DistanceSquared(ref->GetPosition(), req.origin) <= kMaxDistSq) {
-                        refsToDelete.push_back(ref);
-                    }
-
-                    return RE::BSContainer::ForEachResult::kContinue;
-                    });
-
-                for (RE::TESObjectREFR* ref : refsToDelete) {
-                    DeleteDroppedFakeGoldRef(ref);
                 }
-            }
 
-            g_pendingNearbyFakeGoldCleanup.clear();
-        }
-
-        void QueueProcessPendingNearbyFakeGoldCleanup()
-        {
-            auto* taskInterface = SKSE::GetTaskInterface();
-            if (!taskInterface) {
-                LOG_ERROR("QueueProcessPendingNearbyFakeGoldCleanup failed: no SKSE task interface.");
-                return;
-            }
-
-            taskInterface->AddTask([]() {
-                ProcessPendingNearbyFakeGoldCleanup();
+                // Schedule the next pass
+                QueueRepeatedNearbyFakeGoldCleanup(a_origin, a_frames - 1);
                 });
         }
 
-        void QueueAggressiveNearbyFakeGoldCleanup(const RE::NiPoint3& a_origin, std::int32_t a_amount)
-        {
-            QueuePendingNearbyFakeGoldCleanup(a_origin, a_amount);
-            ProcessPendingNearbyFakeGoldCleanup();
-
-            QueuePendingNearbyFakeGoldCleanup(a_origin, a_amount);
-            QueueProcessPendingNearbyFakeGoldCleanup();
-
-            QueuePendingNearbyFakeGoldCleanup(a_origin, a_amount);
-            QueueProcessPendingNearbyFakeGoldCleanup();
-        }
+        // Container helpers
 
         void RemoveFakeGoldFromContainer(RE::FormID a_containerID, std::int32_t a_amount)
         {
             RE::TESObjectMISC* fakeGold = Forms::GetFakeGold();
-            if (!fakeGold || a_containerID == 0) {
-                return;
-            }
-
+            if (!fakeGold || a_containerID == 0) return;
             RE::TESObjectREFR* containerRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_containerID);
-            if (!containerRef) {
-                return;
-            }
-
+            if (!containerRef) return;
             FakeGoldSyncGuard guard;
-            containerRef->RemoveItem(
-                fakeGold,
-                a_amount,
-                RE::ITEM_REMOVE_REASON::kRemove,
-                nullptr,
-                nullptr);
+            containerRef->RemoveItem(fakeGold, a_amount, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
         }
 
+        // Menu list refresh
         void RefreshOpenMenuItemListsNow()
         {
-            if (IsVRRuntime()) {
-                LOG_TRACE("RefreshOpenMenuItemListsNow skipped on VR runtime.");
-                return;
-            }
-
+            if (IsVRRuntime()) return;
             RE::UI* ui = RE::UI::GetSingleton();
-            if (!ui) {
-                LOG_ERROR("RefreshOpenMenuItemListsNow failed: UI singleton not found.");
-                return;
-            }
-
-            if (auto inventoryMenu = ui->GetMenu<RE::InventoryMenu>()) {
-                if (auto* itemList = inventoryMenu->GetRuntimeData().itemList) {
-                    itemList->Update();
-                }
-            }
-
-            if (auto containerMenu = ui->GetMenu<RE::ContainerMenu>()) {
-                if (auto* itemList = containerMenu->GetRuntimeData().itemList) {
-                    itemList->Update();
-                }
-            }
-
-            if (auto barterMenu = ui->GetMenu<RE::BarterMenu>()) {
-                if (auto* itemList = barterMenu->GetRuntimeData().itemList) {
-                    itemList->Update();
-                }
-            }
+            if (!ui) return;
+            auto refreshList = [](auto menu) { if (menu) { if (auto* list = menu->GetRuntimeData().itemList) list->Update(); } };
+            refreshList(ui->GetMenu<RE::InventoryMenu>());
+            refreshList(ui->GetMenu<RE::ContainerMenu>());
+            refreshList(ui->GetMenu<RE::BarterMenu>());
         }
 
         void QueueRefreshOpenMenuItemLists()
         {
-            if (IsVRRuntime()) {
-                LOG_TRACE("QueueRefreshOpenMenuItemLists skipped on VR runtime.");
-                return;
-            }
-
-            auto* taskInterface = SKSE::GetTaskInterface();
-            if (!taskInterface) {
-                LOG_ERROR("QueueRefreshOpenMenuItemLists failed: no SKSE task interface.");
-                return;
-            }
-
-            taskInterface->AddTask([]() {
-                RefreshOpenMenuItemListsNow();
-                });
+            if (IsVRRuntime()) return;
+            auto* task = SKSE::GetTaskInterface();
+            if (!task) return;
+            task->AddTask([]() { RefreshOpenMenuItemListsNow(); });
         }
+
+        // Event sink
 
         class EventSink final :
             public RE::BSTEventSink<RE::MenuOpenCloseEvent>,
-            public RE::BSTEventSink<RE::TESContainerChangedEvent>
+            public RE::BSTEventSink<RE::TESContainerChangedEvent>,
+            public RE::BSTEventSink<RE::TESHarvestedEvent::ItemHarvested>,
+            public RE::BSTEventSink<RE::TESActivateEvent>,
+            public RE::BSTEventSink<RE::TESHitEvent>
         {
         public:
-            static EventSink* GetSingleton()
-            {
-                static EventSink singleton;
-                return &singleton;
-            }
+            static EventSink* GetSingleton() { static EventSink s; return &s; }
 
             void InitializeNow()
             {
                 SetFakeGoldPlayable(true);
                 Runtime::Refresh();
+                g_initializing = false;
             }
+
+            // Menu open/Menu close 
 
             RE::BSEventNotifyControl ProcessEvent(
                 const RE::MenuOpenCloseEvent* a_event,
                 RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
             {
-                if (!a_event || !IsRelevantMenu(a_event->menuName)) {
+                if (!a_event || !IsRelevantMenu(a_event->menuName))
                     return RE::BSEventNotifyControl::kContinue;
-                }
 
                 if (IsInventoryStyleMenu(a_event->menuName)) {
                     if (a_event->opening) {
                         SetFakeGoldPlayable(true);
-
-                        if (IsVRRuntime()) {
-                            QueueRuntimeRefresh();
-                        }
-                        else {
-                            QueueRefreshOpenMenuItemLists();
-                        }
+                        IsVRRuntime() ? QueueRuntimeRefresh() : QueueRefreshOpenMenuItemLists();
                     }
                     else if (a_event->menuName == RE::InventoryMenu::MENU_NAME) {
-                        ProcessPendingNearbyFakeGoldCleanup();
                         Runtime::Refresh();
                     }
-
                     return RE::BSEventNotifyControl::kContinue;
                 }
 
                 if (IsBlockedMenu(a_event->menuName)) {
                     SetFakeGoldPlayable(!a_event->opening);
-
-                    if (IsVRRuntime()) {
-                        QueueRuntimeRefresh();
-                    }
-                    else {
-                        QueueRefreshOpenMenuItemLists();
-                    }
-
-                    if (!a_event->opening) {
-                        Runtime::Refresh();
-                    }
-
+                    IsVRRuntime() ? QueueRuntimeRefresh() : QueueRefreshOpenMenuItemLists();
+                    if (!a_event->opening) Runtime::Refresh();
                     return RE::BSEventNotifyControl::kContinue;
                 }
 
                 if (!a_event->opening && ShouldCheckSettingsOnClose(a_event->menuName)) {
-                    if (Settings::ReloadIfChanged()) {
+                    const bool changed = Settings::ReloadIfChanged();
+                    if (changed) {
+                        LOG_TRACE("Settings reloaded from menu close: {}", a_event->menuName.c_str());
                         Runtime::Refresh();
+                        Gold::SyncFakeGoldToRealGold();
+                        Gold::ApplyGoldWeight();
                     }
                 }
 
                 return RE::BSEventNotifyControl::kContinue;
             }
 
+            //Harvest/Pickup
+
+            RE::BSEventNotifyControl ProcessEvent(
+                const RE::TESHarvestedEvent::ItemHarvested* a_event,
+                RE::BSTEventSource<RE::TESHarvestedEvent::ItemHarvested>*)
+            {
+                if (a_event && a_event->produceItem && IsFakeGoldPickupBase(a_event->produceItem->GetFormID()))
+                    LOG_TRACE("ItemHarvested fired for {:08X} — should have been caught by TESActivateEvent.",
+                        a_event->produceItem->GetFormID());
+                return RE::BSEventNotifyControl::kContinue;
+            }
+
+            //Activate/Pickup
+
+            RE::BSEventNotifyControl ProcessEvent(
+                const RE::TESActivateEvent* a_event,
+                RE::BSTEventSource<RE::TESActivateEvent>*)
+            {
+                if (!a_event)
+                    return RE::BSEventNotifyControl::kContinue;
+
+                RE::TESObjectREFR* activated = a_event->objectActivated.get();
+                if (!activated)
+                    return RE::BSEventNotifyControl::kContinue;
+
+                RE::TESForm* baseObj = activated->GetBaseObject();
+                if (!baseObj || !IsFakeGoldPickupBase(baseObj->GetFormID()))
+                    return RE::BSEventNotifyControl::kContinue;
+
+                RE::TESObjectREFR* actionRef = a_event->actionRef.get();
+                RE::Actor* receiver = actionRef ? actionRef->As<RE::Actor>() : nullptr;
+
+                LOG_TRACE("TESActivateEvent: ref {:08X} (base {:08X}) activated by {:08X}.",
+                    activated->GetFormID(), baseObj->GetFormID(),
+                    actionRef ? actionRef->GetFormID() : 0);
+
+                if (Gold::HandleFakeGoldPickup(activated, baseObj->GetFormID(), receiver)) {
+                    activated->Disable();
+                    activated->SetDelete(true);
+                }
+
+                return RE::BSEventNotifyControl::kContinue;
+            }
+
+            // Hit/Explosion
+
+            RE::BSEventNotifyControl ProcessEvent(
+                const RE::TESHitEvent* a_event,
+                RE::BSTEventSource<RE::TESHitEvent>*)
+            {
+                if (!a_event) return RE::BSEventNotifyControl::kContinue;
+
+                RE::TESObjectREFR* target = a_event->target.get();
+                if (!target) return RE::BSEventNotifyControl::kContinue;
+
+                RE::TESForm* baseObj = target->GetBaseObject();
+                if (!baseObj || !IsFakeGoldPickupBase(baseObj->GetFormID()))
+                    return RE::BSEventNotifyControl::kContinue;
+
+                if (!target->extraList.HasType(RE::ExtraDataType::kOwnership))
+                    return RE::BSEventNotifyControl::kContinue;
+
+                RE::TESObjectREFR* aggressor = a_event->cause.get();
+                LOG_TRACE("TESHitEvent: ref {:08X} (base {:08X}) hit by {:08X}.",
+                    target->GetFormID(), baseObj->GetFormID(),
+                    aggressor ? aggressor->GetFormID() : 0);
+
+                Gold::HandleFakeGoldHit(target, aggressor);
+                return RE::BSEventNotifyControl::kContinue;
+            }
+
+            //Drop/Pickup
+
             RE::BSEventNotifyControl ProcessEvent(
                 const RE::TESContainerChangedEvent* a_event,
                 RE::BSTEventSource<RE::TESContainerChangedEvent>*)
             {
-                if (!a_event || m_handlingContainerChange) {
+                if (!a_event || m_handlingContainerChange || g_initializing)
                     return RE::BSEventNotifyControl::kContinue;
-                }
+                if (a_event->itemCount <= 0)
+                    return RE::BSEventNotifyControl::kContinue;
 
                 RE::PlayerCharacter* player = RE::PlayerCharacter::GetSingleton();
-                if (!player) {
-                    return RE::BSEventNotifyControl::kContinue;
-                }
+                if (!player) return RE::BSEventNotifyControl::kContinue;
 
-                const auto playerID = player->GetFormID();
+                const RE::FormID playerID = player->GetFormID();
 
+                //Resync after gold change
                 if (IsRealGoldBase(a_event->baseObj)) {
-                    if (a_event->oldContainer == playerID || a_event->newContainer == playerID) {
+                    if (a_event->oldContainer == playerID || a_event->newContainer == playerID)
                         RefreshWithFakeGoldHidden();
-                    }
-
                     return RE::BSEventNotifyControl::kContinue;
                 }
 
-                if (!IsFakeGoldBase(a_event->baseObj) || g_ignoreFakeGoldEvents) {
+                if (!IsFakeGoldBase(a_event->baseObj) || g_ignoreFakeGoldEvents)
                     return RE::BSEventNotifyControl::kContinue;
-                }
 
                 m_handlingContainerChange = true;
 
+                // Remove fakegold if it gets mistakenly picked up
                 if (a_event->newContainer == playerID) {
                     RE::TESObjectMISC* fakeGold = Forms::GetFakeGold();
                     if (fakeGold) {
                         FakeGoldSyncGuard guard;
-                        player->RemoveItem(
-                            fakeGold,
-                            a_event->itemCount,
-                            RE::ITEM_REMOVE_REASON::kRemove,
-                            nullptr,
-                            nullptr);
+                        player->RemoveItem(fakeGold, a_event->itemCount,
+                            RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
                     }
-
                     Runtime::Refresh();
                     m_handlingContainerChange = false;
                     return RE::BSEventNotifyControl::kContinue;
                 }
 
+                // FakeGold dropped from player inventory
                 if (a_event->oldContainer == playerID) {
-                    const auto amount = ResolveDroppedGoldAmount(*a_event);
-
+                    const std::int32_t amount = ResolveDroppedGoldAmount(*a_event);
                     SetFakeGoldPlayable(false);
 
                     if (HasWorldReference(*a_event)) {
                         RE::TESObjectREFR* droppedRef = a_event->reference.get().get();
-
-                        RE::NiPoint3 droppedPos = player->GetPosition();
-                        RE::NiPoint3 droppedRot = player->GetAngle();
-
-                        if (droppedRef) {
-                            droppedPos = droppedRef->GetPosition();
-                            droppedRot = droppedRef->GetAngle();
-                            DeleteDroppedFakeGoldRef(droppedRef);
+                        if (!droppedRef || droppedRef->GetBaseObject() != Forms::GetFakeGold()) {
+                            m_handlingContainerChange = false;
+                            return RE::BSEventNotifyControl::kContinue;
                         }
 
-                        Gold::HandleFakeGoldDropAtLocation(amount, droppedPos, droppedRot);
-                        QueueAggressiveNearbyFakeGoldCleanup(droppedPos, amount);
+                        const RE::NiPoint3 pos = droppedRef->GetPosition();
+                        const RE::NiPoint3 rot = droppedRef->GetAngle();
 
-                        Runtime::Refresh();
-                        RestoreFakeGoldPlayableStateFromMenus();
+                        // Attempt immediate delete, then keep scanning for
+                        // 60 frames should do it
+                        DeleteDroppedFakeGoldRef(droppedRef);
+                        Gold::HandleFakeGoldDropAtLocation(amount, pos, rot);
+                        QueueRepeatedNearbyFakeGoldCleanup(pos, 60);
                     }
                     else if (a_event->newContainer != 0) {
                         RemoveFakeGoldFromContainer(a_event->newContainer, amount);
-                        Runtime::Refresh();
-                        RestoreFakeGoldPlayableStateFromMenus();
-                    }
-                    else if (a_event->newContainer == 0) {
-                        Gold::HandleFakeGoldDrop(amount);
-                        QueueAggressiveNearbyFakeGoldCleanup(player->GetPosition(), amount);
-
-                        Runtime::Refresh();
-                        RestoreFakeGoldPlayableStateFromMenus();
                     }
                     else {
-                        Runtime::Refresh();
-                        RestoreFakeGoldPlayableStateFromMenus();
+                        Gold::HandleFakeGoldDrop(amount);
+                        QueueRepeatedNearbyFakeGoldCleanup(player->GetPosition(), 60);
                     }
+
+                    Runtime::Refresh();
+                    RestoreFakeGoldPlayableStateFromMenus();
                 }
 
                 m_handlingContainerChange = false;
@@ -492,13 +420,12 @@ namespace DLLMAIN::GoldInInventory::Hooks
             bool m_handlingContainerChange{ false };
         };
 
+        // Sink registration
+
         bool RegisterMenuSink()
         {
             RE::UI* ui = RE::UI::GetSingleton();
-            if (!ui) {
-                return false;
-            }
-
+            if (!ui) return false;
             ui->AddEventSink<RE::MenuOpenCloseEvent>(EventSink::GetSingleton());
             return true;
         }
@@ -506,47 +433,42 @@ namespace DLLMAIN::GoldInInventory::Hooks
         bool RegisterContainerChangedSink()
         {
             RE::ScriptEventSourceHolder* source = RE::ScriptEventSourceHolder::GetSingleton();
-            if (!source) {
-                return false;
-            }
-
+            if (!source) return false;
             source->AddEventSink<RE::TESContainerChangedEvent>(EventSink::GetSingleton());
+            source->AddEventSink<RE::TESActivateEvent>(EventSink::GetSingleton());
+            source->AddEventSink<RE::TESHitEvent>(EventSink::GetSingleton());
             return true;
         }
     }
 
-    FakeGoldSyncGuard::FakeGoldSyncGuard()
-    {
-        BeginFakeGoldSync();
-    }
 
-    FakeGoldSyncGuard::~FakeGoldSyncGuard()
-    {
-        EndFakeGoldSync();
-    }
+    // Public
+    
+    // god i love my safeguards, skyrim is a mess and the plugin would shid its pants otherwise
+    FakeGoldSyncGuard::FakeGoldSyncGuard() { BeginFakeGoldSync(); }
+    FakeGoldSyncGuard::~FakeGoldSyncGuard() { EndFakeGoldSync(); }
 
-    void BeginFakeGoldSync()
-    {
-        g_ignoreFakeGoldEvents = true;
-    }
-
-    void EndFakeGoldSync()
-    {
-        g_ignoreFakeGoldEvents = false;
-    }
-
-    bool IsIgnoringFakeGoldEvents()
-    {
-        return g_ignoreFakeGoldEvents;
-    }
+    void BeginFakeGoldSync() { g_ignoreFakeGoldEvents = true; }
+    void EndFakeGoldSync() { g_ignoreFakeGoldEvents = false; }
+    bool IsIgnoringFakeGoldEvents() { return g_ignoreFakeGoldEvents; }
 
     bool Install()
     {
         const bool menuOK = RegisterMenuSink();
         const bool containerOK = RegisterContainerChangedSink();
-
         EventSink::GetSingleton()->InitializeNow();
-
         return menuOK && containerOK;
+    }
+
+    bool RegisterHarvestSink()
+    {
+        static bool s_registered = false;
+        if (s_registered) { LOG_INFO("RegisterHarvestSink: already registered."); return true; }
+        auto* source = RE::TESHarvestedEvent::GetEventSource();
+        if (!source) { LOG_ERROR("RegisterHarvestSink: source not found."); return false; }
+        source->AddEventSink<RE::TESHarvestedEvent::ItemHarvested>(EventSink::GetSingleton());
+        s_registered = true;
+        LOG_INFO("RegisterHarvestSink: registered sucessfully.");
+        return true;
     }
 }

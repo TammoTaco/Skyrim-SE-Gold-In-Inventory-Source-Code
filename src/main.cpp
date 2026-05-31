@@ -53,3 +53,4 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
     logger::info("Plugin load complete, waiting for kDataLoaded...");
     return true;
 }
+// https://www.youtube.com/watch?v=3mjTdTsT9oY

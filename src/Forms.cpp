@@ -53,6 +53,12 @@ namespace DLLMAIN::GoldInInventory::Forms
         return Lookup<RE::TESGlobal>(a_formID, kPluginName);
     }
 
+    RE::BGSExplosion* GetDustExplosion()
+    {
+        return Lookup<RE::BGSExplosion>(kDustExplosion, kPluginName);
+    }
+
+    template RE::BGSExplosion* Lookup<RE::BGSExplosion>(RE::FormID, std::string_view);
     template RE::TESObjectMISC* Lookup<RE::TESObjectMISC>(RE::FormID, std::string_view);
     template RE::TESFlora* Lookup<RE::TESFlora>(RE::FormID, std::string_view);
     template RE::TESObjectACTI* Lookup<RE::TESObjectACTI>(RE::FormID, std::string_view);
